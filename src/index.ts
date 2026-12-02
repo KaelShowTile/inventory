@@ -988,13 +988,14 @@ async function shopifyGraphqlFetch(cleanDomain: string, db: any, settings: any, 
 function calculateShopifyStock(rawStock: number | string | null | undefined, suffix?: string | null, m2PerBox?: number | string | null): number {
   const cleanSuffix = String(suffix || '').trim().toLowerCase();
   const validStock = Math.max(0, Number(rawStock) || 0);
-  if (cleanSuffix === 'm2') {
+  if (cleanSuffix === 'm2' || cleanSuffix === 'm²') {
     const boxSize = Number(m2PerBox);
     if (boxSize > 0) {
-      return Math.floor(validStock / boxSize);
+      // Add tiny epsilon (1e-9) to avoid IEEE 754 precision issues like 4.2 / 1.4 = 2.9999999999999996
+      return Math.floor((validStock / boxSize) + 1e-9);
     }
   }
-  return Math.floor(validStock);
+  return Math.floor(validStock + 1e-9);
 }
 
 async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunkSize: number = 50) {
@@ -1009,12 +1010,18 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
     const logDetails: any = { chunk, results: [] };
 
     try {
-      // 1. Batch-resolve variant metadata (productId, inventoryItem.id, current inventoryPolicy) in one GraphQL call
+      // 1. Batch-resolve variant metadata (productId, inventoryItem.id, current inventoryPolicy, and product metafields) in one GraphQL call
       const variantGids = chunk.map(item => {
         const vId = String(item.id).replace(/^gid:\/\/shopify\/ProductVariant\//, '').trim();
         return `gid://shopify/ProductVariant/${vId}`;
       });
-      const variantMetaMap = new Map<string, { productId?: string; inventoryItemId?: string; currentPolicy?: string }>();
+      const variantMetaMap = new Map<string, {
+        productId?: string;
+        inventoryItemId?: string;
+        currentPolicy?: string;
+        currentForceInStockMf?: string | null;
+        currentBackorderMessageMf?: string | null;
+      }>();
 
       try {
         const metaQuery = {
@@ -1023,7 +1030,15 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
               ... on ProductVariant {
                 id
                 inventoryPolicy
-                product { id }
+                product {
+                  id
+                  forceInStockMf: metafield(namespace: "custom", key: "force_in_stock") {
+                    value
+                  }
+                  backorderMessageMf: metafield(namespace: "custom", key: "backorder_message") {
+                    value
+                  }
+                }
                 inventoryItem { id }
               }
             }
@@ -1041,7 +1056,9 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
             variantMetaMap.set(cleanVid, {
               productId: node.product?.id || undefined,
               inventoryItemId: fullInvId ? String(fullInvId).split('/').pop() : undefined,
-              currentPolicy: node.inventoryPolicy || undefined
+              currentPolicy: node.inventoryPolicy || undefined,
+              currentForceInStockMf: node.product?.forceInStockMf?.value ?? null,
+              currentBackorderMessageMf: node.product?.backorderMessageMf?.value ?? null
             });
           }
         }
@@ -1051,6 +1068,12 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
 
       const quantitiesToSet: any[] = [];
       const policyUpdatesByProduct = new Map<string, Array<{ id: string; inventoryPolicy: string }>>();
+      const productFlagsMap = new Map<string, {
+        force_in_stock: boolean;
+        backorder: boolean;
+        currentForceInStockMf: string | null;
+        currentBackorderMessageMf: string | null;
+      }>();
 
       for (const item of chunk) {
         const vId = String(item.id).replace(/^gid:\/\/shopify\/ProductVariant\//, '').trim();
@@ -1071,15 +1094,33 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
           logDetails.results.push({ type: 'inventory', variantId: vId, error: lastErrorMsg });
         }
 
-        const targetPolicy = (item.backorder || item.force_in_stock) ? 'CONTINUE' : 'DENY';
-        if (meta?.productId && meta.currentPolicy !== targetPolicy) {
-          if (!policyUpdatesByProduct.has(meta.productId)) {
-            policyUpdatesByProduct.set(meta.productId, []);
+        const isBackorder = !!item.backorder;
+        const isForceInStock = !!item.force_in_stock;
+        const targetPolicy = (isBackorder || isForceInStock) ? 'CONTINUE' : 'DENY';
+
+        if (meta?.productId) {
+          if (meta.currentPolicy !== targetPolicy) {
+            if (!policyUpdatesByProduct.has(meta.productId)) {
+              policyUpdatesByProduct.set(meta.productId, []);
+            }
+            policyUpdatesByProduct.get(meta.productId)!.push({
+              id: `gid://shopify/ProductVariant/${vId}`,
+              inventoryPolicy: targetPolicy
+            });
           }
-          policyUpdatesByProduct.get(meta.productId)!.push({
-            id: `gid://shopify/ProductVariant/${vId}`,
-            inventoryPolicy: targetPolicy
-          });
+
+          const existingFlags = productFlagsMap.get(meta.productId);
+          if (existingFlags) {
+            existingFlags.force_in_stock = existingFlags.force_in_stock || isForceInStock;
+            existingFlags.backorder = existingFlags.backorder || isBackorder;
+          } else {
+            productFlagsMap.set(meta.productId, {
+              force_in_stock: isForceInStock,
+              backorder: isBackorder,
+              currentForceInStockMf: meta.currentForceInStockMf ?? null,
+              currentBackorderMessageMf: meta.currentBackorderMessageMf ?? null
+            });
+          }
         }
       }
 
@@ -1165,6 +1206,83 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
         } catch (err: any) {
           console.warn(`Shopify variant policy exception for ${productId}:`, err);
           logDetails.results.push({ type: 'policy', productId, error: err.message });
+        }
+      }
+
+      // 4. Push Product-level boolean metafields (custom.force_in_stock & custom.backorder_message) via metafieldsSet (max 25 per call)
+      const metafieldsToSet: Array<{ ownerId: string; namespace: string; key: string; type: string; value: string }> = [];
+      for (const [productId, flags] of productFlagsMap.entries()) {
+        const targetForceStr = flags.force_in_stock ? 'true' : 'false';
+        const targetBackorderStr = flags.backorder ? 'true' : 'false';
+
+        if (flags.currentForceInStockMf !== targetForceStr) {
+          metafieldsToSet.push({
+            ownerId: productId,
+            namespace: 'custom',
+            key: 'force_in_stock',
+            type: 'boolean',
+            value: targetForceStr
+          });
+        }
+        if (flags.currentBackorderMessageMf !== targetBackorderStr) {
+          metafieldsToSet.push({
+            ownerId: productId,
+            namespace: 'custom',
+            key: 'backorder_message',
+            type: 'boolean',
+            value: targetBackorderStr
+          });
+        }
+      }
+
+      for (let m = 0; m < metafieldsToSet.length; m += 25) {
+        const mfBatch = metafieldsToSet.slice(m, m + 25);
+        try {
+          const mfMutation = {
+            query: `mutation metafieldsSet($metafields: [MetafieldsSetInput!]!) {
+              metafieldsSet(metafields: $metafields) {
+                metafields {
+                  id
+                  namespace
+                  key
+                  value
+                }
+                userErrors {
+                  code
+                  field
+                  message
+                }
+              }
+            }`,
+            variables: { metafields: mfBatch }
+          };
+          const mfRes = await shopifyGraphqlFetch(cleanDomain, db, settings, mfMutation);
+          const mfText = await mfRes.text();
+          if (mfRes.ok) {
+            const mfJson: any = JSON.parse(mfText);
+            const mfErrors = [
+              ...(mfJson?.errors || []).map((e: any) => e.message),
+              ...(mfJson?.data?.metafieldsSet?.userErrors || []).map((e: any) => `${e.code || ''} ${e.field?.join('.') || ''}: ${e.message}`)
+            ];
+            if (mfErrors.length > 0) {
+              hasError = true;
+              lastErrorMsg = mfErrors.join(' | ');
+              console.warn("Shopify metafieldsSet errors:", mfErrors);
+              logDetails.results.push({ type: 'metafields', error: lastErrorMsg });
+            } else {
+              logDetails.results.push({ type: 'metafields', success: true, count: mfBatch.length });
+            }
+          } else {
+            hasError = true;
+            lastErrorMsg = `Metafields HTTP ${mfRes.status} - ${mfText.substring(0, 150)}`;
+            console.warn("Shopify metafieldsSet HTTP error:", mfText);
+            logDetails.results.push({ type: 'metafields', error: lastErrorMsg });
+          }
+        } catch (err: any) {
+          hasError = true;
+          lastErrorMsg = err.message;
+          console.warn("Shopify metafieldsSet exception:", err);
+          logDetails.results.push({ type: 'metafields', error: err.message });
         }
       }
 
