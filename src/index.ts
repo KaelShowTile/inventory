@@ -281,7 +281,7 @@ const ADMIN_HTML = `
                         let msg = 'Sync completed!\\n\\n';
                         if (res.details.cht) msg += 'CHT: ' + (res.details.cht.ok ? 'Success (' + res.details.cht.updated + ' products updated)' : 'Failed: ' + (res.details.cht.error || 'Skipped')) + '\\n';
                         if (res.details.gto) msg += 'GTO: ' + (res.details.gto.ok ? 'Success (' + res.details.gto.updated + ' products updated)' : 'Failed: ' + (res.details.gto.error || 'Skipped')) + '\\n';
-                        if (res.details.cht_shopify) msg += 'CHT Shopify: ' + (res.details.cht_shopify.ok ? 'Success (' + res.details.cht_shopify.updated + ' variants updated)' : 'Failed: ' + (res.details.cht_shopify.error || 'Skipped'));
+                        if (res.details.cht_shopify) msg += 'CHT Shopify: ' + (res.details.cht_shopify.ok ? (res.details.cht_shopify.queued ? 'Queued (' + res.details.cht_shopify.queued + ' variants queued for background sync)' : 'Success (' + res.details.cht_shopify.updated + ' variants updated)') : 'Failed: ' + (res.details.cht_shopify.error || res.details.cht_shopify.reason || 'Skipped'));
                         alert(msg);
                     },
                     error: function(err) {
@@ -1662,11 +1662,10 @@ export default {
         const body: any = await request.json();
         if (!body.sku) return new Response(JSON.stringify({ error: 'SKU required' }), { status: 400 });
 
-        // 1. Snapshot MAX stock BEFORE delete
-        const target = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id, cht_shopify_product_id, cht_shopify_inventory_item_id FROM products WHERE sku = ?").bind(body.sku).first();
+        // 1. Snapshot MAX stock BEFORE delete (D1: CHT & GTO WooCommerce only; CHT Shopify is driven 100% by Turso)
+        const target = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id FROM products WHERE sku = ?").bind(body.sku).first();
         const preChtMap = new Map();
         const preGtoMap = new Map();
-        let preShopify: any = null;
         if (target) {
           if (target.cht_id) {
             const { results } = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(cht_product_id AS INTEGER) = ? GROUP BY CAST(cht_product_id AS INTEGER)").bind(target.cht_id).all();
@@ -1675,10 +1674,6 @@ export default {
           if (target.gto_id) {
             const { results } = await env.tile_db.prepare("SELECT CAST(gto_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(gto_product_id AS INTEGER) = ? GROUP BY CAST(gto_product_id AS INTEGER)").bind(target.gto_id).all();
             results.forEach((r: any) => preGtoMap.set(r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock }));
-          }
-          if (target.cht_shopify_product_id) {
-            const r = await env.tile_db.prepare("SELECT cht_shopify_product_id as id, cht_shopify_inventory_item_id as inventory_item_id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id = ? GROUP BY cht_shopify_product_id").bind(target.cht_shopify_product_id).first();
-            if (r) preShopify = { id: r.id, inventory_item_id: r.inventory_item_id, stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock };
           }
         }
 
@@ -1689,7 +1684,6 @@ export default {
         // 3. Snapshot MAX stock AFTER delete
         const postChtMap = new Map();
         const postGtoMap = new Map();
-        let postShopify: any = null;
         if (target) {
           if (target.cht_id) {
             const { results } = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(cht_product_id AS INTEGER) = ? GROUP BY CAST(cht_product_id AS INTEGER)").bind(target.cht_id).all();
@@ -1698,10 +1692,6 @@ export default {
           if (target.gto_id) {
             const { results } = await env.tile_db.prepare("SELECT CAST(gto_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(gto_product_id AS INTEGER) = ? GROUP BY CAST(gto_product_id AS INTEGER)").bind(target.gto_id).all();
             results.forEach((r: any) => postGtoMap.set(r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock }));
-          }
-          if (target.cht_shopify_product_id) {
-            const r = await env.tile_db.prepare("SELECT cht_shopify_product_id as id, cht_shopify_inventory_item_id as inventory_item_id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id = ? GROUP BY cht_shopify_product_id").bind(target.cht_shopify_product_id).first();
-            if (r) postShopify = { id: r.id, inventory_item_id: r.inventory_item_id, stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock };
           }
         }
 
@@ -1726,23 +1716,8 @@ export default {
           }
         }
 
-        const shopifyUpdates: any[] = [];
-        if (target && target.cht_shopify_product_id) {
-          const oldVal = preShopify ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: target.cht_shopify_inventory_item_id };
-          const newVal = postShopify ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: target.cht_shopify_inventory_item_id };
-          if (oldVal.stock !== newVal.stock || oldVal.backorder !== newVal.backorder || oldVal.force_in_stock !== newVal.force_in_stock) {
-            shopifyUpdates.push({
-              id: target.cht_shopify_product_id,
-              inventory_item_id: newVal.inventory_item_id || oldVal.inventory_item_id,
-              stock: newVal.stock,
-              backorder: !!newVal.backorder,
-              force_in_stock: !!newVal.force_in_stock
-            });
-          }
-        }
-
         // 5. Auto-push to websites if there are changes
-        if (chtUpdates.length > 0 || gtoUpdates.length > 0 || shopifyUpdates.length > 0) {
+        if (chtUpdates.length > 0 || gtoUpdates.length > 0) {
           const { results: settingsRows } = await env.tile_db.prepare("SELECT * FROM settings").all();
           const settings: any = {};
           settingsRows.forEach((r: any) => settings[r.key] = r.value);
@@ -1752,9 +1727,6 @@ export default {
           }
           if (gtoUpdates.length > 0 && env.STOCK_QUEUE) {
             ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'gto', gtoUpdates).catch(e => console.error("Auto GTO Queue Error:", e)));
-          }
-          if (shopifyUpdates.length > 0 && env.STOCK_QUEUE) {
-            ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'cht_shopify', shopifyUpdates).catch(e => console.error("Auto Shopify Queue Error (DELETE):", e)));
           }
         }
 
@@ -2131,27 +2103,22 @@ export default {
       try {
         const body: any = await request.json();
 
-        // 1. Snapshot MAX stock BEFORE map update
-        const current = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id, cht_shopify_product_id, cht_shopify_inventory_item_id FROM products WHERE sku = ?").bind(body.sku).first();
+        // 1. Snapshot MAX stock BEFORE map update (D1: CHT & GTO WooCommerce only; CHT Shopify is driven 100% by Turso)
+        const current = await env.tile_db.prepare("SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id FROM products WHERE sku = ?").bind(body.sku).first();
         const chtIds = new Set<number>();
         const gtoIds = new Set<number>();
-        const shopifyIds = new Set<string>();
         if (current) {
           if (current.cht_id) chtIds.add(current.cht_id);
           if (current.gto_id) gtoIds.add(current.gto_id);
-          if (current.cht_shopify_product_id) shopifyIds.add(String(current.cht_shopify_product_id));
         }
         if (body.cht_product_id) chtIds.add(Number(body.cht_product_id));
         if (body.gto_product_id) gtoIds.add(Number(body.gto_product_id));
-        if (body.cht_shopify_product_id) shopifyIds.add(String(body.cht_shopify_product_id));
 
         const chtIdsArr = Array.from(chtIds);
         const gtoIdsArr = Array.from(gtoIds);
-        const shopifyIdsArr = Array.from(shopifyIds);
 
         let preChtMap = new Map();
         let preGtoMap = new Map();
-        let preShopifyMap = new Map();
         if (chtIdsArr.length > 0) {
           const ph = chtIdsArr.map(() => '?').join(',');
           const { results } = await env.tile_db.prepare(`SELECT CAST(cht_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(cht_product_id AS INTEGER) IN (${ph}) GROUP BY CAST(cht_product_id AS INTEGER)`).bind(...chtIdsArr).all();
@@ -2162,13 +2129,8 @@ export default {
           const { results } = await env.tile_db.prepare(`SELECT CAST(gto_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(gto_product_id AS INTEGER) IN (${ph}) GROUP BY CAST(gto_product_id AS INTEGER)`).bind(...gtoIdsArr).all();
           preGtoMap = new Map(results.map((r: any) => [r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock }]));
         }
-        if (shopifyIdsArr.length > 0) {
-          const ph = shopifyIdsArr.map(() => '?').join(',');
-          const { results } = await env.tile_db.prepare(`SELECT cht_shopify_product_id as id, cht_shopify_inventory_item_id as inventory_item_id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id IN (${ph}) GROUP BY cht_shopify_product_id`).bind(...shopifyIdsArr).all();
-          preShopifyMap = new Map(results.map((r: any) => [r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock, inventory_item_id: r.inventory_item_id }]));
-        }
 
-        // 2. Perform map update
+        // 2. Perform map update (D1 only; do not overwrite Turso Shopify mappings from D1 admin UI)
         await env.tile_db.prepare(`
           UPDATE products 
           SET cht_product_id = ?1, cht_product_name = ?2, 
@@ -2187,75 +2149,9 @@ export default {
           body.sku
         ).run();
 
-        // Dual-write CHT Shopify mapping to Turso products table if parent product exists
-        let tursoMappedShopifyUpdate: any = null;
-        try {
-          const parentRow = await tursoClient.execute({
-            sql: `SELECT product_parent_id FROM inventory WHERE sku = ? LIMIT 1`,
-            args: [body.sku]
-          });
-          const parentId = parentRow.rows[0]?.product_parent_id;
-          if (parentId) {
-            const aggRes = await tursoClient.execute({
-              sql: `SELECT MAX(backorder) as has_backorder,
-                           COALESCE(MAX(CASE WHEN backorder = 0 THEN available ELSE NULL END), 0) as max_stock
-                    FROM inventory
-                    WHERE product_parent_id = ?`,
-              args: [parentId]
-            });
-            const curRes = await tursoClient.execute({
-              sql: `SELECT cht_and_gto_stock_status, suffix, m2_per_box FROM products WHERE product_id = ?`,
-              args: [parentId]
-            });
-            let statusObj: any = { force_in_stock: false, backorder: false, max_stock: 0, shopify_stock: 0 };
-            if (curRes.rows[0]?.cht_and_gto_stock_status) {
-              try {
-                statusObj = { ...statusObj, ...JSON.parse(curRes.rows[0].cht_and_gto_stock_status as string) };
-              } catch (e) { }
-            }
-            if (aggRes.rows[0]) {
-              statusObj.max_stock = Number(aggRes.rows[0].max_stock) || 0;
-              statusObj.backorder = aggRes.rows[0].has_backorder === 1;
-            }
-            statusObj.force_in_stock = !!body.force_in_stock;
-            const suffix = curRes.rows[0]?.suffix as string;
-            const m2PerBox = curRes.rows[0]?.m2_per_box as number;
-            statusObj.shopify_stock = calculateShopifyStock(statusObj.max_stock, suffix, m2PerBox);
-
-            await tursoClient.execute({
-              sql: `UPDATE products 
-                    SET cht_shopify_id = ?, 
-                        cht_shopify_name = ?, 
-                        cht_shopify_inventory_item_id = ?,
-                        cht_and_gto_stock_status = ? 
-                    WHERE product_id = ?`,
-              args: [
-                body.cht_shopify_product_id || null,
-                body.cht_shopify_product_name || null,
-                body.cht_shopify_inventory_item_id || null,
-                JSON.stringify(statusObj),
-                parentId
-              ]
-            });
-
-            if (body.cht_shopify_product_id) {
-              tursoMappedShopifyUpdate = {
-                id: String(body.cht_shopify_product_id).trim(),
-                inventory_item_id: body.cht_shopify_inventory_item_id || null,
-                stock: statusObj.shopify_stock,
-                backorder: !!statusObj.backorder,
-                force_in_stock: !!statusObj.force_in_stock
-              };
-            }
-          }
-        } catch (te: any) {
-          console.error("Turso dual-write error (map):", te);
-        }
-
         // 3. Snapshot MAX stock AFTER map update
         let postChtMap = new Map();
         let postGtoMap = new Map();
-        let postShopifyMap = new Map();
         if (chtIdsArr.length > 0) {
           const ph = chtIdsArr.map(() => '?').join(',');
           const { results } = await env.tile_db.prepare(`SELECT CAST(cht_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(cht_product_id AS INTEGER) IN (${ph}) GROUP BY CAST(cht_product_id AS INTEGER)`).bind(...chtIdsArr).all();
@@ -2265,11 +2161,6 @@ export default {
           const ph = gtoIdsArr.map(() => '?').join(',');
           const { results } = await env.tile_db.prepare(`SELECT CAST(gto_product_id AS INTEGER) as id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE CAST(gto_product_id AS INTEGER) IN (${ph}) GROUP BY CAST(gto_product_id AS INTEGER)`).bind(...gtoIdsArr).all();
           postGtoMap = new Map(results.map((r: any) => [r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock }]));
-        }
-        if (shopifyIdsArr.length > 0) {
-          const ph = shopifyIdsArr.map(() => '?').join(',');
-          const { results } = await env.tile_db.prepare(`SELECT cht_shopify_product_id as id, cht_shopify_inventory_item_id as inventory_item_id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id IN (${ph}) GROUP BY cht_shopify_product_id`).bind(...shopifyIdsArr).all();
-          postShopifyMap = new Map(results.map((r: any) => [r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock, inventory_item_id: r.inventory_item_id }]));
         }
 
         // 4. Compare and find what actually changed
@@ -2293,28 +2184,8 @@ export default {
           }
         }
 
-        const shopifyUpdates: any[] = [];
-        const allShopifyIds = new Set([...preShopifyMap.keys(), ...postShopifyMap.keys()]);
-        for (const id of allShopifyIds) {
-          if (tursoMappedShopifyUpdate && String(id).trim() === tursoMappedShopifyUpdate.id) {
-            shopifyUpdates.push(tursoMappedShopifyUpdate);
-            continue;
-          }
-          const oldVal = preShopifyMap.get(id) ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: null };
-          const newVal = postShopifyMap.get(id) ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: null };
-          if (oldVal.stock !== newVal.stock || oldVal.backorder !== newVal.backorder || oldVal.force_in_stock !== newVal.force_in_stock) {
-            shopifyUpdates.push({
-              id,
-              inventory_item_id: newVal.inventory_item_id || oldVal.inventory_item_id,
-              stock: Math.max(0, Math.floor(Number(newVal.stock) || 0)),
-              backorder: !!newVal.backorder,
-              force_in_stock: !!newVal.force_in_stock
-            });
-          }
-        }
-
         // 5. Auto-push to websites if there are changes
-        if (chtUpdates.length > 0 || gtoUpdates.length > 0 || shopifyUpdates.length > 0) {
+        if (chtUpdates.length > 0 || gtoUpdates.length > 0) {
           const { results: settingsRows } = await env.tile_db.prepare("SELECT * FROM settings").all();
           const settings: any = {};
           settingsRows.forEach((r: any) => settings[r.key] = r.value);
@@ -2324,9 +2195,6 @@ export default {
           }
           if (gtoUpdates.length > 0 && env.STOCK_QUEUE) {
             ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'gto', gtoUpdates).catch(e => console.error("Auto GTO Queue Error:", e)));
-          }
-          if (shopifyUpdates.length > 0 && env.STOCK_QUEUE) {
-            ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'cht_shopify', shopifyUpdates).catch(e => console.error("Auto Shopify Queue Error (MAP):", e)));
           }
         }
 
@@ -2370,11 +2238,8 @@ export default {
           }
         }
 
-        // Sync CHT Shopify (Turso first with unit suffix/m2_per_box rules, fallback to D1 during transition)
+        // Sync CHT Shopify (100% driven by Turso; only products with linked inventory records; async via STOCK_QUEUE)
         if (settings.shopify_store_domain && settings.shopify_client_id && settings.shopify_client_secret && settings.shopify_location_id) {
-          let payload: any[] = [];
-
-          // 1. Try querying Turso products (using suffix and m2_per_box rules)
           try {
             const tursoShopifyRes = await tursoClient.execute({
               sql: `SELECT p.product_id, p.cht_shopify_id as id, p.cht_shopify_inventory_item_id as inventory_item_id,
@@ -2382,53 +2247,86 @@ export default {
                            COALESCE(MAX(CASE WHEN inv.backorder = 0 THEN inv.available ELSE NULL END), 0) as max_stock,
                            MAX(inv.backorder) as has_backorder
                     FROM products p
-                    LEFT JOIN inventory inv ON inv.product_parent_id = p.product_id
+                    INNER JOIN inventory inv ON inv.product_parent_id = p.product_id
                     WHERE p.cht_shopify_id IS NOT NULL AND TRIM(p.cht_shopify_id) != ''
                     GROUP BY p.product_id`
             });
 
-            if (tursoShopifyRes.rows.length > 0) {
-              payload = tursoShopifyRes.rows.map((r: any) => {
-                const stock = calculateShopifyStock(r.max_stock, r.suffix, r.m2_per_box);
-                let forceInStock = false;
-                if (r.cht_and_gto_stock_status) {
-                  try {
-                    const parsed = JSON.parse(r.cht_and_gto_stock_status as string);
-                    if (parsed && parsed.force_in_stock) forceInStock = true;
-                  } catch (e) { }
+            const mergedShopifyMap = new Map<string, { id: string; inventory_item_id: string | null; stock: number; backorder: boolean; force_in_stock: boolean }>();
+            const statusUpdateStatements: Array<{ sql: string; args: any[] }> = [];
+
+            for (const r of tursoShopifyRes.rows as any[]) {
+              const shopifyId = String(r.id).trim();
+              if (!shopifyId) continue;
+
+              const rawStock = Number(r.max_stock) || 0;
+              const hasBackorder = r.has_backorder === 1;
+              const shopifyStock = calculateShopifyStock(rawStock, r.suffix, r.m2_per_box);
+
+              let statusObj: any = { force_in_stock: false, backorder: false, max_stock: 0, shopify_stock: 0 };
+              const prevStatusStr = r.cht_and_gto_stock_status ? String(r.cht_and_gto_stock_status) : '';
+              if (prevStatusStr) {
+                try {
+                  const parsed = JSON.parse(prevStatusStr);
+                  if (parsed && typeof parsed === 'object') {
+                    statusObj = { ...statusObj, ...parsed };
+                  }
+                } catch (e) { }
+              }
+              const forceInStock = !!statusObj.force_in_stock;
+
+              // Sync snapshot back to Turso if changed so incremental /sync delta checks stay accurate
+              if (statusObj.max_stock !== rawStock || statusObj.backorder !== hasBackorder || statusObj.shopify_stock !== shopifyStock) {
+                statusObj.max_stock = rawStock;
+                statusObj.backorder = hasBackorder;
+                statusObj.shopify_stock = shopifyStock;
+                statusUpdateStatements.push({
+                  sql: `UPDATE products SET cht_and_gto_stock_status = ? WHERE product_id = ?`,
+                  args: [JSON.stringify(statusObj), r.product_id]
+                });
+              }
+
+              // Merge stock/flags if multiple Turso products share the same cht_shopify_id
+              const existing = mergedShopifyMap.get(shopifyId);
+              if (existing) {
+                existing.stock = Math.max(existing.stock, shopifyStock);
+                existing.backorder = existing.backorder || hasBackorder;
+                existing.force_in_stock = existing.force_in_stock || forceInStock;
+                if (!existing.inventory_item_id && r.inventory_item_id) {
+                  existing.inventory_item_id = String(r.inventory_item_id).trim();
                 }
-                return {
-                  id: r.id,
-                  inventory_item_id: r.inventory_item_id || null,
-                  stock,
-                  backorder: r.has_backorder === 1,
+              } else {
+                mergedShopifyMap.set(shopifyId, {
+                  id: shopifyId,
+                  inventory_item_id: r.inventory_item_id ? String(r.inventory_item_id).trim() : null,
+                  stock: shopifyStock,
+                  backorder: hasBackorder,
                   force_in_stock: forceInStock
-                };
-              });
+                });
+              }
+            }
+
+            if (statusUpdateStatements.length > 0) {
+              for (let i = 0; i < statusUpdateStatements.length; i += 100) {
+                await tursoClient.batch(statusUpdateStatements.slice(i, i + 100), "write");
+              }
+            }
+
+            const payload = Array.from(mergedShopifyMap.values());
+            if (payload.length > 0) {
+              if (env.STOCK_QUEUE) {
+                await sendUpdatesToQueue(env.STOCK_QUEUE, 'cht_shopify', payload);
+                resultsObj.cht_shopify = { status: 202, ok: true, queued: payload.length, updated: payload.length };
+              } else {
+                const res = await pushShopifyInChunks(settings, payload, env.tile_db);
+                resultsObj.cht_shopify = { status: res.hasError ? 207 : 200, ok: res.ok, updated: res.updated, error: res.error };
+              }
+            } else {
+              resultsObj.cht_shopify = { ok: false, reason: 'No Turso products with linked inventory mapped to CHT Shopify' };
             }
           } catch (te: any) {
-            console.error("Turso fetch shopify products error (sync-websites):", te);
-          }
-
-          // 2. Fallback to D1 products table during transition if Turso has no mapped products
-          if (payload.length === 0) {
-            const { results: shopifyData } = await env.tile_db.prepare("SELECT cht_shopify_product_id as id, cht_shopify_inventory_item_id as inventory_item_id, MAX(CAST(stock AS REAL)) as stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id IS NOT NULL GROUP BY cht_shopify_product_id").all();
-            if (shopifyData.length > 0) {
-              payload = shopifyData.map((r: any) => ({
-                id: r.id,
-                inventory_item_id: r.inventory_item_id,
-                stock: Math.max(0, Math.floor(Number(r.stock) || 0)),
-                backorder: !!r.backorder,
-                force_in_stock: !!r.force_in_stock
-              }));
-            }
-          }
-
-          if (payload.length > 0) {
-            const res = await pushShopifyInChunks(settings, payload, env.tile_db);
-            resultsObj.cht_shopify = { status: res.hasError ? 207 : 200, ok: res.ok, updated: res.updated, error: res.error };
-          } else {
-            resultsObj.cht_shopify = { ok: false, reason: 'No mapped products for CHT Shopify' };
+            console.error("Turso fetch/queue shopify products error (sync-websites):", te);
+            resultsObj.cht_shopify = { status: 500, ok: false, error: te.message };
           }
         }
 
@@ -2471,29 +2369,26 @@ export default {
           items = [items];
         }
 
-        // --- FIND AFFECTED IDs ---
+        // --- FIND AFFECTED IDs (D1: CHT & GTO WooCommerce only; CHT Shopify is driven 100% by Turso) ---
         const skus = items.map((p: any) => p.sku);
         const chtIds = new Set<number>();
         const gtoIds = new Set<number>();
-        const shopifyIds = new Set<string>();
 
         if (skus.length > 0) {
           const chunkSize = 100;
           for (let i = 0; i < skus.length; i += chunkSize) {
             const chunk = skus.slice(i, i + chunkSize);
             const placeholders = chunk.map(() => '?').join(',');
-            const affected = await env.tile_db.prepare(`SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id, cht_shopify_product_id as shopify_id FROM products WHERE sku IN (${placeholders})`).bind(...chunk).all();
+            const affected = await env.tile_db.prepare(`SELECT CAST(cht_product_id AS INTEGER) as cht_id, CAST(gto_product_id AS INTEGER) as gto_id FROM products WHERE sku IN (${placeholders})`).bind(...chunk).all();
             affected.results.forEach((r: any) => {
               if (r.cht_id) chtIds.add(r.cht_id);
               if (r.gto_id) gtoIds.add(r.gto_id);
-              if (r.shopify_id) shopifyIds.add(String(r.shopify_id));
             });
           }
         }
 
         const chtIdsArr = Array.from(chtIds);
         const gtoIdsArr = Array.from(gtoIds);
-        const shopifyIdsArr = Array.from(shopifyIds);
 
         const chunkFetch = async (ids: number[], field: string, targetMap: Map<any, any>) => {
           for (let i = 0; i < ids.length; i += 100) {
@@ -2504,22 +2399,11 @@ export default {
           }
         };
 
-        const chunkFetchShopify = async (ids: string[], targetMap: Map<any, any>) => {
-          for (let i = 0; i < ids.length; i += 100) {
-            const chunk = ids.slice(i, i + 100);
-            const ph = chunk.map(() => '?').join(',');
-            const { results } = await env.tile_db.prepare(`SELECT cht_shopify_product_id as id, MAX(cht_shopify_inventory_item_id) as inventory_item_id, MAX(CAST(stock AS REAL)) as max_stock, MAX(backorder) as backorder, MAX(force_in_stock) as force_in_stock FROM products WHERE cht_shopify_product_id IN (${ph}) GROUP BY cht_shopify_product_id`).bind(...chunk).all();
-            results.forEach((r: any) => targetMap.set(r.id, { stock: r.max_stock, backorder: r.backorder, force_in_stock: r.force_in_stock, inventory_item_id: r.inventory_item_id }));
-          }
-        };
-
-        // 1. Snapshot MAX stock BEFORE update
+        // 1. Snapshot MAX stock BEFORE update (D1: CHT & GTO)
         let preChtMap = new Map();
         let preGtoMap = new Map();
-        let preShopifyMap = new Map();
         if (chtIdsArr.length > 0) await chunkFetch(chtIdsArr, 'cht_product_id', preChtMap);
         if (gtoIdsArr.length > 0) await chunkFetch(gtoIdsArr, 'gto_product_id', preGtoMap);
-        if (shopifyIdsArr.length > 0) await chunkFetchShopify(shopifyIdsArr, preShopifyMap);
 
         // Prepare statement using UPSERT to insert or update existing products
         const stmt = env.tile_db.prepare(`
@@ -2555,9 +2439,8 @@ export default {
           await env.tile_db.batch(batchStatements);
         }
 
-        // Turso dual-write
+        // Turso dual-write (drives CHT Shopify 100%)
         const tursoShopifyUpdates: any[] = [];
-        const tursoHandledShopifyIds = new Set<string>();
         try {
           const skusToUpdate: string[] = items.map((p: any) => p.sku);
 
@@ -2619,14 +2502,15 @@ export default {
             await tursoClient.batch(tursoStatements.slice(i, i + 100), "write");
           }
 
-          // Post-process products max_stock and backorder
+          // Post-process products max_stock, backorder, and collect affected cht_shopify_ids
           const chunkSize = 100;
+          const changedShopifyIds = new Set<string>();
 
           for (let i = 0; i < skusToUpdate.length; i += chunkSize) {
             const skuChunk = skusToUpdate.slice(i, i + chunkSize);
             const placeholders = skuChunk.map(() => '?').join(',');
 
-            // Find unique product_parent_ids
+            // Find unique product_parent_ids (unlinked inventory records are skipped automatically)
             const res = await tursoClient.execute({
               sql: `SELECT DISTINCT product_parent_id FROM inventory WHERE sku IN (${placeholders}) AND product_parent_id IS NOT NULL`,
               args: skuChunk
@@ -2636,7 +2520,7 @@ export default {
             if (productIds.length > 0) {
               const pPlaceholders = productIds.map(() => '?').join(',');
 
-              // Aggregate max_stock and backorder
+              // Aggregate max_stock and backorder across linked inventory records
               const aggRes = await tursoClient.execute({
                 sql: `SELECT product_parent_id, 
                                 MAX(backorder) as has_backorder, 
@@ -2700,17 +2584,10 @@ export default {
 
                 const shopifyIdStr = prodInfo.cht_shopify_id ? String(prodInfo.cht_shopify_id).trim() : '';
                 if (shopifyIdStr) {
-                  tursoHandledShopifyIds.add(shopifyIdStr);
                   const policyChanged = (oldBackorder !== existingStatus.backorder) || (oldForceInStock !== existingStatus.force_in_stock);
                   const stockChanged = oldShopifyStock !== newShopifyStock;
                   if (policyChanged || stockChanged) {
-                    tursoShopifyUpdates.push({
-                      id: shopifyIdStr,
-                      inventory_item_id: prodInfo.cht_shopify_inventory_item_id || null,
-                      stock: newShopifyStock,
-                      backorder: existingStatus.backorder,
-                      force_in_stock: !!existingStatus.force_in_stock
-                    });
+                    changedShopifyIds.add(shopifyIdStr);
                   }
                 }
               }
@@ -2720,19 +2597,74 @@ export default {
               }
             }
           }
+
+          // Re-aggregate & merge all Turso products sharing each changed cht_shopify_id (INNER JOIN ensures only products with linked inventory participate)
+          if (changedShopifyIds.size > 0) {
+            const changedShopifyIdsArr = Array.from(changedShopifyIds);
+            const mergedShopifyMap = new Map<string, { id: string; inventory_item_id: string | null; stock: number; backorder: boolean; force_in_stock: boolean }>();
+
+            for (let i = 0; i < changedShopifyIdsArr.length; i += chunkSize) {
+              const idChunk = changedShopifyIdsArr.slice(i, i + chunkSize);
+              const sPlaceholders = idChunk.map(() => '?').join(',');
+              const mergedRes = await tursoClient.execute({
+                sql: `SELECT p.product_id, p.cht_shopify_id as id, p.cht_shopify_inventory_item_id as inventory_item_id,
+                             p.m2_per_box, p.suffix, p.cht_and_gto_stock_status,
+                             COALESCE(MAX(CASE WHEN inv.backorder = 0 THEN inv.available ELSE NULL END), 0) as max_stock,
+                             MAX(inv.backorder) as has_backorder
+                      FROM products p
+                      INNER JOIN inventory inv ON inv.product_parent_id = p.product_id
+                      WHERE p.cht_shopify_id IN (${sPlaceholders})
+                      GROUP BY p.product_id`,
+                args: idChunk
+              });
+
+              for (const r of mergedRes.rows as any[]) {
+                const shopifyId = String(r.id).trim();
+                if (!shopifyId) continue;
+
+                const shopifyStock = calculateShopifyStock(r.max_stock, r.suffix, r.m2_per_box);
+                const hasBackorder = r.has_backorder === 1;
+                let forceInStock = false;
+                if (r.cht_and_gto_stock_status) {
+                  try {
+                    const parsed = JSON.parse(r.cht_and_gto_stock_status as string);
+                    if (parsed && parsed.force_in_stock) forceInStock = true;
+                  } catch (e) { }
+                }
+
+                const existing = mergedShopifyMap.get(shopifyId);
+                if (existing) {
+                  existing.stock = Math.max(existing.stock, shopifyStock);
+                  existing.backorder = existing.backorder || hasBackorder;
+                  existing.force_in_stock = existing.force_in_stock || forceInStock;
+                  if (!existing.inventory_item_id && r.inventory_item_id) {
+                    existing.inventory_item_id = String(r.inventory_item_id).trim();
+                  }
+                } else {
+                  mergedShopifyMap.set(shopifyId, {
+                    id: shopifyId,
+                    inventory_item_id: r.inventory_item_id ? String(r.inventory_item_id).trim() : null,
+                    stock: shopifyStock,
+                    backorder: hasBackorder,
+                    force_in_stock: forceInStock
+                  });
+                }
+              }
+            }
+
+            tursoShopifyUpdates.push(...mergedShopifyMap.values());
+          }
         } catch (e: any) {
           console.error("Turso dual-write error (POST sync):", e);
         }
 
-        // 2. Snapshot MAX stock AFTER update
+        // 2. Snapshot MAX stock AFTER update (D1: CHT & GTO WooCommerce)
         let postChtMap = new Map();
         let postGtoMap = new Map();
-        let postShopifyMap = new Map();
         if (chtIdsArr.length > 0) await chunkFetch(chtIdsArr, 'cht_product_id', postChtMap);
         if (gtoIdsArr.length > 0) await chunkFetch(gtoIdsArr, 'gto_product_id', postGtoMap);
-        if (shopifyIdsArr.length > 0) await chunkFetchShopify(shopifyIdsArr, postShopifyMap);
 
-        // 3. Compare and find what actually changed
+        // 3. Compare and find what actually changed (D1: CHT & GTO WooCommerce)
         const chtUpdates: any[] = [];
         const allChtIds = new Set([...preChtMap.keys(), ...postChtMap.keys()]);
         for (const id of allChtIds) {
@@ -2753,34 +2685,9 @@ export default {
           }
         }
 
-        const shopifyUpdates: any[] = [];
-        const allShopifyIds = new Set([...preShopifyMap.keys(), ...postShopifyMap.keys()]);
-        for (const id of allShopifyIds) {
-          const oldVal = preShopifyMap.get(id) ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: null };
-          const newVal = postShopifyMap.get(id) ?? { stock: 0, backorder: 0, force_in_stock: 0, inventory_item_id: null };
-          if (oldVal.stock !== newVal.stock || oldVal.backorder !== newVal.backorder || oldVal.force_in_stock !== newVal.force_in_stock) {
-            shopifyUpdates.push({
-              id,
-              inventory_item_id: newVal.inventory_item_id || oldVal.inventory_item_id,
-              stock: Math.max(0, Math.floor(Number(newVal.stock) || 0)),
-              backorder: !!newVal.backorder,
-              force_in_stock: !!newVal.force_in_stock
-            });
-          }
-        }
-
-        // 4. Auto-push to websites if there are changes
-        const d1FallbackShopifyUpdates = shopifyUpdates.filter(u => !tursoHandledShopifyIds.has(String(u.id).trim()));
-        const shopifyUpdateMap = new Map<string, any>();
-        for (const u of d1FallbackShopifyUpdates) {
-          shopifyUpdateMap.set(String(u.id).trim(), u);
-        }
-        for (const u of tursoShopifyUpdates) {
-          shopifyUpdateMap.set(String(u.id).trim(), u);
-        }
-        const finalShopifyUpdates = Array.from(shopifyUpdateMap.values());
-        let pushResults = { cht_pushed: chtUpdates.length, gto_pushed: gtoUpdates.length, shopify_pushed: finalShopifyUpdates.length };
-        if (chtUpdates.length > 0 || gtoUpdates.length > 0 || finalShopifyUpdates.length > 0) {
+        // 4. Auto-push to websites if there are changes (CHT/GTO from D1; CHT Shopify 100% from Turso)
+        let pushResults = { cht_pushed: chtUpdates.length, gto_pushed: gtoUpdates.length, shopify_pushed: tursoShopifyUpdates.length };
+        if (chtUpdates.length > 0 || gtoUpdates.length > 0 || tursoShopifyUpdates.length > 0) {
           const { results: settingsRows } = await env.tile_db.prepare("SELECT * FROM settings").all();
           const settings: any = {};
           settingsRows.forEach((r: any) => settings[r.key] = r.value);
@@ -2794,8 +2701,8 @@ export default {
             ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'gto', gtoUpdates).catch(e => console.error("Auto GTO Queue Error:", e)));
           }
 
-          if (finalShopifyUpdates.length > 0 && env.STOCK_QUEUE) {
-            ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'cht_shopify', finalShopifyUpdates).catch(e => console.error("Auto Shopify Queue Error:", e)));
+          if (tursoShopifyUpdates.length > 0 && env.STOCK_QUEUE) {
+            ctx.waitUntil(sendUpdatesToQueue(env.STOCK_QUEUE, 'cht_shopify', tursoShopifyUpdates).catch(e => console.error("Auto Shopify Queue Error:", e)));
           }
         }
 
