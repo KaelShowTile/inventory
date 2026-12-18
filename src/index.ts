@@ -957,32 +957,46 @@ async function shopifyGraphqlFetch(cleanDomain: string, db: any, settings: any, 
   const endpoint = `https://${cleanDomain}/admin/api/${SHOPIFY_API_VERSION}/graphql.json`;
   const bodyStr = JSON.stringify(gqlBody);
 
-  let res = await fetch(endpoint, {
+  const doPost = (t: string) => fetch(endpoint, {
     method: 'POST',
     headers: {
       'Content-Type': 'application/json',
-      'X-Shopify-Access-Token': token,
+      'X-Shopify-Access-Token': t,
       'User-Agent': 'Mozilla/5.0'
     },
     body: bodyStr
   });
 
+  let res = await doPost(token);
+
   if (res.status === 401) {
     console.warn("Shopify returned 401 with cached token, refreshing token and retrying once...");
     const refreshed = await getShopifyAccessToken(db, settings, true);
     token = refreshed.token;
-    res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        'Content-Type': 'application/json',
-        'X-Shopify-Access-Token': token,
-        'User-Agent': 'Mozilla/5.0'
-      },
-      body: bodyStr
-    });
+    res = await doPost(token);
+  }
+
+  // In-flight backoff retry for transient 429 / 5xx responses (up to 2 retries)
+  for (let attempt = 1; attempt <= 2 && (res.status === 429 || res.status === 502 || res.status === 503 || res.status === 504); attempt++) {
+    const retryAfterSec = Number(res.headers.get('Retry-After') || 0);
+    const delayMs = retryAfterSec > 0 ? Math.min(retryAfterSec * 1000, 4000) : attempt * 1500;
+    console.warn(`Shopify returned HTTP ${res.status}, retrying in ${delayMs}ms (attempt ${attempt}/2)...`);
+    await new Promise(resolve => setTimeout(resolve, delayMs));
+    res = await doPost(token);
   }
 
   return res;
+}
+
+function isShopifyThrottled(httpStatus: number, gqlErrors?: any[]): boolean {
+  if (httpStatus === 429 || httpStatus === 502 || httpStatus === 503 || httpStatus === 504) return true;
+  if (Array.isArray(gqlErrors)) {
+    return gqlErrors.some((e: any) =>
+      String(e?.extensions?.code || '').toUpperCase() === 'THROTTLED' ||
+      /throttl/i.test(String(e?.message || ''))
+    );
+  }
+  return false;
 }
 
 function calculateShopifyStock(rawStock: number | string | null | undefined, suffix?: string | null, m2PerBox?: number | string | null): number {
@@ -1001,6 +1015,7 @@ function calculateShopifyStock(rawStock: number | string | null | undefined, suf
 async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunkSize: number = 50) {
   let successCount = 0;
   let hasError = false;
+  let throttled = false;
   let lastErrorMsg = '';
   const cleanDomain = cleanShopifyDomain(settings.shopify_store_domain || '');
   const cleanLocId = (settings.shopify_location_id || '').replace(/^gid:\/\/shopify\/Location\//, '').trim();
@@ -1048,6 +1063,12 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
         const metaRes = await shopifyGraphqlFetch(cleanDomain, db, settings, metaQuery);
         if (metaRes.ok) {
           const metaJson: any = await metaRes.json();
+          if (isShopifyThrottled(metaRes.status, metaJson?.errors)) {
+            throttled = true;
+            hasError = true;
+            lastErrorMsg = 'Shopify GraphQL throttled during getVariantsMeta';
+            logDetails.results.push({ type: 'meta', error: lastErrorMsg });
+          }
           const nodes = metaJson?.data?.nodes || [];
           for (const node of nodes) {
             if (!node || !node.id) continue;
@@ -1061,6 +1082,11 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
               currentBackorderMessageMf: node.product?.backorderMessageMf?.value ?? null
             });
           }
+        } else if (isShopifyThrottled(metaRes.status)) {
+          throttled = true;
+          hasError = true;
+          lastErrorMsg = `Shopify HTTP ${metaRes.status} throttled during getVariantsMeta`;
+          logDetails.results.push({ type: 'meta', error: lastErrorMsg });
         }
       } catch (e: any) {
         console.warn("Failed to batch-resolve Shopify variant metadata:", e);
@@ -1153,6 +1179,7 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
           const gqlErrors = mJson?.errors || [];
           const userErrors = mJson?.data?.inventorySetQuantities?.userErrors || [];
           if (gqlErrors.length > 0) {
+            if (isShopifyThrottled(mRes.status, gqlErrors)) throttled = true;
             hasError = true;
             lastErrorMsg = gqlErrors.map((e: any) => e.message).join(' | ');
             logDetails.results.push({ type: 'inventory', error: lastErrorMsg });
@@ -1165,6 +1192,7 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
             logDetails.results.push({ type: 'inventory', success: true, count: quantitiesToSet.length });
           }
         } else {
+          if (isShopifyThrottled(mRes.status)) throttled = true;
           hasError = true;
           lastErrorMsg = `HTTP ${mRes.status} ${mRes.statusText} - ${mText.substring(0, 200)}`;
           logDetails.results.push({ type: 'inventory', error: lastErrorMsg });
@@ -1189,19 +1217,25 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
           const pText = await pRes.text();
           if (pRes.ok) {
             const pJson: any = JSON.parse(pText);
+            if (isShopifyThrottled(pRes.status, pJson?.errors)) throttled = true;
             const pErrors = [
               ...(pJson?.errors || []).map((e: any) => e.message),
               ...(pJson?.data?.productVariantsBulkUpdate?.userErrors || []).map((e: any) => `${e.field?.join('.') || ''}: ${e.message}`)
             ];
             if (pErrors.length > 0) {
+              hasError = true;
+              lastErrorMsg = pErrors.join(' | ');
               console.warn(`Shopify variant policy update errors for ${productId}:`, pErrors);
-              logDetails.results.push({ type: 'policy', productId, error: pErrors.join(' | ') });
+              logDetails.results.push({ type: 'policy', productId, error: lastErrorMsg });
             } else {
               logDetails.results.push({ type: 'policy', productId, success: true, count: variants.length });
             }
           } else {
+            if (isShopifyThrottled(pRes.status)) throttled = true;
+            hasError = true;
+            lastErrorMsg = `HTTP ${pRes.status} - ${pText.substring(0, 150)}`;
             console.warn(`Shopify variant policy HTTP error for ${productId}:`, pText);
-            logDetails.results.push({ type: 'policy', productId, error: `HTTP ${pRes.status} - ${pText.substring(0, 150)}` });
+            logDetails.results.push({ type: 'policy', productId, error: lastErrorMsg });
           }
         } catch (err: any) {
           console.warn(`Shopify variant policy exception for ${productId}:`, err);
@@ -1260,6 +1294,7 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
           const mfText = await mfRes.text();
           if (mfRes.ok) {
             const mfJson: any = JSON.parse(mfText);
+            if (isShopifyThrottled(mfRes.status, mfJson?.errors)) throttled = true;
             const mfErrors = [
               ...(mfJson?.errors || []).map((e: any) => e.message),
               ...(mfJson?.data?.metafieldsSet?.userErrors || []).map((e: any) => `${e.code || ''} ${e.field?.join('.') || ''}: ${e.message}`)
@@ -1273,6 +1308,7 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
               logDetails.results.push({ type: 'metafields', success: true, count: mfBatch.length });
             }
           } else {
+            if (isShopifyThrottled(mfRes.status)) throttled = true;
             hasError = true;
             lastErrorMsg = `Metafields HTTP ${mfRes.status} - ${mfText.substring(0, 150)}`;
             console.warn("Shopify metafieldsSet HTTP error:", mfText);
@@ -1307,7 +1343,7 @@ async function pushShopifyInChunks(settings: any, payload: any[], db: any, chunk
     await db.prepare("DELETE FROM sync_logs WHERE id NOT IN (SELECT id FROM sync_logs ORDER BY created_at DESC, id DESC LIMIT 100)").run();
   }
 
-  return { ok: successCount > 0 || !hasError, updated: successCount, hasError, error: lastErrorMsg };
+  return { ok: (successCount > 0 || !hasError) && !throttled, updated: successCount, hasError, error: lastErrorMsg, throttled };
 }
 
 async function recordApiTestData(db: any, table: string, data: any) {
@@ -2247,8 +2283,14 @@ export default {
                            COALESCE(MAX(CASE WHEN inv.backorder = 0 THEN inv.available ELSE NULL END), 0) as max_stock,
                            MAX(inv.backorder) as has_backorder
                     FROM products p
-                    INNER JOIN inventory inv ON inv.product_parent_id = p.product_id
+                    INNER JOIN collections c ON c.collection_id = p.collection_id
+                    INNER JOIN inventory inv
+                      ON LOWER(TRIM(COALESCE(inv.extracted_name, ''))) = LOWER(TRIM(COALESCE(c.collection_name, '')))
+                     AND LOWER(TRIM(COALESCE(inv.extracted_colour, ''))) = LOWER(TRIM(COALESCE(p.color, '')))
+                     AND LOWER(TRIM(COALESCE(inv.extracted_finish, ''))) = LOWER(TRIM(COALESCE(p.finish, '')))
+                     AND LOWER(TRIM(COALESCE(inv.extracted_size, ''))) = LOWER(TRIM(COALESCE(p.size, '')))
                     WHERE p.cht_shopify_id IS NOT NULL AND TRIM(p.cht_shopify_id) != ''
+                      AND TRIM(COALESCE(c.collection_name, '')) != ''
                     GROUP BY p.product_id`
             });
 
@@ -2502,76 +2544,96 @@ export default {
             await tursoClient.batch(tursoStatements.slice(i, i + 100), "write");
           }
 
-          // Post-process products max_stock, backorder, and collect affected cht_shopify_ids
+          // Post-process products max_stock, backorder, and collect affected cht_shopify_ids via dynamic 4-feature match
           const chunkSize = 100;
           const changedShopifyIds = new Set<string>();
+          const affectedFeatures = new Map<string, { name: string; colour: string; finish: string; size: string }>();
 
           for (let i = 0; i < skusToUpdate.length; i += chunkSize) {
             const skuChunk = skusToUpdate.slice(i, i + chunkSize);
             const placeholders = skuChunk.map(() => '?').join(',');
 
-            // Find unique product_parent_ids (unlinked inventory records are skipped automatically)
-            const res = await tursoClient.execute({
-              sql: `SELECT DISTINCT product_parent_id FROM inventory WHERE sku IN (${placeholders}) AND product_parent_id IS NOT NULL`,
+            const featRes = await tursoClient.execute({
+              sql: `SELECT DISTINCT
+                      LOWER(TRIM(COALESCE(extracted_name, ''))) as norm_name,
+                      LOWER(TRIM(COALESCE(extracted_colour, ''))) as norm_colour,
+                      LOWER(TRIM(COALESCE(extracted_finish, ''))) as norm_finish,
+                      LOWER(TRIM(COALESCE(extracted_size, ''))) as norm_size
+                    FROM inventory
+                    WHERE sku IN (${placeholders})
+                      AND extracted_name IS NOT NULL
+                      AND TRIM(extracted_name) != ''`,
               args: skuChunk
             });
-            const productIds = res.rows.map((r: any) => r.product_parent_id);
+            for (const r of featRes.rows as any[]) {
+              const name = String(r.norm_name || '');
+              if (!name) continue;
+              const colour = String(r.norm_colour || '');
+              const finish = String(r.norm_finish || '');
+              const size = String(r.norm_size || '');
+              affectedFeatures.set(`${name}\u0000${colour}\u0000${finish}\u0000${size}`, { name, colour, finish, size });
+            }
+          }
 
-            if (productIds.length > 0) {
-              const pPlaceholders = productIds.map(() => '?').join(',');
+          const featureList = Array.from(affectedFeatures.values());
+          const featureBatchSize = 50;
+          const updateStatements: Array<{ sql: string; args: any[] }> = [];
 
-              // Aggregate max_stock and backorder across linked inventory records
-              const aggRes = await tursoClient.execute({
-                sql: `SELECT product_parent_id, 
-                                MAX(backorder) as has_backorder, 
-                                COALESCE(MAX(CASE WHEN backorder = 0 THEN available ELSE NULL END), 0) as max_stock 
-                         FROM inventory 
-                         WHERE product_parent_id IN (${pPlaceholders}) 
-                         GROUP BY product_parent_id`,
-                args: productIds
-              });
+          for (let i = 0; i < featureList.length; i += featureBatchSize) {
+            const featChunk = featureList.slice(i, i + featureBatchSize);
 
-              // Fetch existing product details including suffix, m2_per_box, and shopify mappings
-              const prodRes = await tursoClient.execute({
-                sql: `SELECT product_id, suffix, m2_per_box, cht_shopify_id, cht_shopify_inventory_item_id, cht_and_gto_stock_status FROM products WHERE product_id IN (${pPlaceholders})`,
-                args: productIds
-              });
+            // Batch-read inventory aggregations using idx_inventory_features_lower
+            const aggQueries = featChunk.map(f => ({
+              sql: `SELECT MAX(backorder) as has_backorder,
+                           COALESCE(MAX(CASE WHEN backorder = 0 THEN available ELSE NULL END), 0) as max_stock
+                    FROM inventory
+                    WHERE LOWER(TRIM(COALESCE(extracted_name, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(extracted_colour, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(extracted_finish, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(extracted_size, ''))) = ?`,
+              args: [f.name, f.colour, f.finish, f.size]
+            }));
 
-              const productMap = new Map();
-              for (const row of prodRes.rows) {
-                let status: any = { force_in_stock: false, backorder: false, max_stock: 0, shopify_stock: 0 };
-                if (row.cht_and_gto_stock_status) {
+            // Batch-read matched products via collections using idx_collections_name_lower & idx_products_features_lower
+            const prodQueries = featChunk.map(f => ({
+              sql: `SELECT p.product_id, p.suffix, p.m2_per_box, p.cht_shopify_id, p.cht_shopify_inventory_item_id, p.cht_and_gto_stock_status
+                    FROM collections c
+                    INNER JOIN products p ON p.collection_id = c.collection_id
+                    WHERE LOWER(TRIM(COALESCE(c.collection_name, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(p.color, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(p.finish, ''))) = ?
+                      AND LOWER(TRIM(COALESCE(p.size, ''))) = ?`,
+              args: [f.name, f.colour, f.finish, f.size]
+            }));
+
+            const [aggResults, prodResults] = await Promise.all([
+              tursoClient.batch(aggQueries, "read"),
+              tursoClient.batch(prodQueries, "read")
+            ]);
+
+            for (let idx = 0; idx < featChunk.length; idx++) {
+              const aggRow: any = aggResults[idx]?.rows?.[0];
+              const matchedProducts: any[] = prodResults[idx]?.rows || [];
+              if (!aggRow || matchedProducts.length === 0) continue;
+
+              const rawStock = Number(aggRow.max_stock) || 0;
+              const hasBackorder = aggRow.has_backorder === 1;
+
+              for (const prod of matchedProducts) {
+                let existingStatus: any = { force_in_stock: false, backorder: false, max_stock: 0, shopify_stock: 0 };
+                if (prod.cht_and_gto_stock_status) {
                   try {
-                    const parsed = JSON.parse(row.cht_and_gto_stock_status as string);
+                    const parsed = JSON.parse(prod.cht_and_gto_stock_status as string);
                     if (parsed && typeof parsed === 'object') {
-                      status = { ...status, ...parsed };
+                      existingStatus = { ...existingStatus, ...parsed };
                     }
                   } catch (e) { }
                 }
-                productMap.set(row.product_id, {
-                  status,
-                  suffix: row.suffix,
-                  m2_per_box: row.m2_per_box,
-                  cht_shopify_id: row.cht_shopify_id,
-                  cht_shopify_inventory_item_id: row.cht_shopify_inventory_item_id
-                });
-              }
 
-              // Prepare updates for products table
-              const updateStatements = [];
-              for (const row of aggRes.rows) {
-                const pid = row.product_parent_id;
-                const prodInfo = productMap.get(pid);
-                if (!prodInfo) continue;
-
-                const existingStatus = prodInfo.status;
                 const oldShopifyStock = existingStatus.shopify_stock;
                 const oldBackorder = existingStatus.backorder;
                 const oldForceInStock = existingStatus.force_in_stock;
-
-                const rawStock = Number(row.max_stock) || 0;
-                const hasBackorder = row.has_backorder === 1;
-                const newShopifyStock = calculateShopifyStock(rawStock, prodInfo.suffix, prodInfo.m2_per_box);
+                const newShopifyStock = calculateShopifyStock(rawStock, prod.suffix, prod.m2_per_box);
 
                 existingStatus.backorder = hasBackorder;
                 existingStatus.max_stock = rawStock;
@@ -2579,10 +2641,10 @@ export default {
 
                 updateStatements.push({
                   sql: `UPDATE products SET cht_and_gto_stock_status = ? WHERE product_id = ?`,
-                  args: [JSON.stringify(existingStatus), pid]
+                  args: [JSON.stringify(existingStatus), prod.product_id]
                 });
 
-                const shopifyIdStr = prodInfo.cht_shopify_id ? String(prodInfo.cht_shopify_id).trim() : '';
+                const shopifyIdStr = prod.cht_shopify_id ? String(prod.cht_shopify_id).trim() : '';
                 if (shopifyIdStr) {
                   const policyChanged = (oldBackorder !== existingStatus.backorder) || (oldForceInStock !== existingStatus.force_in_stock);
                   const stockChanged = oldShopifyStock !== newShopifyStock;
@@ -2591,14 +2653,16 @@ export default {
                   }
                 }
               }
-
-              if (updateStatements.length > 0) {
-                await tursoClient.batch(updateStatements, "write");
-              }
             }
           }
 
-          // Re-aggregate & merge all Turso products sharing each changed cht_shopify_id (INNER JOIN ensures only products with linked inventory participate)
+          if (updateStatements.length > 0) {
+            for (let i = 0; i < updateStatements.length; i += 100) {
+              await tursoClient.batch(updateStatements.slice(i, i + 100), "write");
+            }
+          }
+
+          // Re-aggregate & merge all Turso products sharing each changed cht_shopify_id via dynamic 4-feature match
           if (changedShopifyIds.size > 0) {
             const changedShopifyIdsArr = Array.from(changedShopifyIds);
             const mergedShopifyMap = new Map<string, { id: string; inventory_item_id: string | null; stock: number; backorder: boolean; force_in_stock: boolean }>();
@@ -2612,8 +2676,14 @@ export default {
                              COALESCE(MAX(CASE WHEN inv.backorder = 0 THEN inv.available ELSE NULL END), 0) as max_stock,
                              MAX(inv.backorder) as has_backorder
                       FROM products p
-                      INNER JOIN inventory inv ON inv.product_parent_id = p.product_id
+                      INNER JOIN collections c ON c.collection_id = p.collection_id
+                      INNER JOIN inventory inv
+                        ON LOWER(TRIM(COALESCE(inv.extracted_name, ''))) = LOWER(TRIM(COALESCE(c.collection_name, '')))
+                       AND LOWER(TRIM(COALESCE(inv.extracted_colour, ''))) = LOWER(TRIM(COALESCE(p.color, '')))
+                       AND LOWER(TRIM(COALESCE(inv.extracted_finish, ''))) = LOWER(TRIM(COALESCE(p.finish, '')))
+                       AND LOWER(TRIM(COALESCE(inv.extracted_size, ''))) = LOWER(TRIM(COALESCE(p.size, '')))
                       WHERE p.cht_shopify_id IN (${sPlaceholders})
+                        AND TRIM(COALESCE(c.collection_name, '')) != ''
                       GROUP BY p.product_id`,
                 args: idChunk
               });
@@ -2814,6 +2884,17 @@ export default {
       const shopifyUpdates = Array.from(shopifyMap.values());
       const res = await pushShopifyInChunks(settings, shopifyUpdates, env.tile_db);
       if (res.hasError) console.error("Queue Shopify Push Error:", res.error);
+      if (res.throttled) {
+        console.warn("Queue Shopify push throttled; retrying only cht_shopify messages with 15s delay.");
+        for (const msg of batch.messages) {
+          if (msg.body.site === 'cht_shopify') {
+            msg.retry({ delaySeconds: 15 });
+          } else {
+            msg.ack();
+          }
+        }
+        return;
+      }
     }
   }
 };
